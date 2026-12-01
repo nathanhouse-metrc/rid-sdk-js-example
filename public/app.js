@@ -1,8 +1,11 @@
 // Retail ID SDK Explorer: the browser UI.
 //
-// Every SDK call runs in the local Node server (src/server.js); this page sends
-// it the raw input text and shows what comes back. The saved API keys never
-// reach this page, only masked.
+// Encode and Decode run right here in the page, on the SDK (see codec.js).
+// Retail ID API calls carry API keys, so they run in the local Node server
+// (src/server.js); this page sends it the raw input text and shows what comes
+// back. The saved API keys never reach this page, only masked.
+
+import * as codec from './codec.js';
 
 // -- DOM helpers -------------------------------------------------------------
 
@@ -62,6 +65,22 @@ async function request(path, body) {
   }
   return data;
 }
+
+/** Run an offline SDK call in the page, shaped like a server outcome. */
+function local(work, failTitle) {
+  try {
+    return { ok: true, ...work() };
+  } catch (error) {
+    return { ok: false, error: { title: failTitle, message: error.message, detail: '' } };
+  }
+}
+
+const EXAMPLES = {
+  batchId: codec.EXAMPLE_BATCH_ID,
+  index: String(codec.EXAMPLE_INDEX),
+  url: codec.EXAMPLE_URL,
+  domain: codec.DEFAULT_DOMAIN,
+};
 
 // -- shared widgets ------------------------------------------------------------
 
@@ -301,7 +320,7 @@ function buildSettings() {
 
 function buildEncode(sendToDecode) {
   const { column, results } = addPanel('Encode');
-  const ex = app.meta.examples;
+  const ex = EXAMPLES;
   const card = new Card('Encode a Retail ID URL',
     'Combine a 24-character hex batch ID (an ObjectId) and an item index into the short URL '
     + 'printed in a Retail ID QR code. Uses getShortUrl().');
@@ -325,9 +344,8 @@ function buildEncode(sendToDecode) {
   decodeButton.disabled = true;
   let lastUrl = '';
 
-  async function randomBatchId() {
-    const data = await request('/api/random-batch-id', {});
-    if (data.batchId) batchId.value = data.batchId;
+  function randomBatchId() {
+    batchId.value = codec.randomBatchId();
   }
 
   function loadExample() {
@@ -338,13 +356,13 @@ function buildEncode(sendToDecode) {
     encode();
   }
 
-  async function encode() {
-    const outcome = await request('/api/encode', {
+  function encode() {
+    const outcome = local(() => codec.encode({
       batchId: batchId.value,
       index: index.value,
       domain: domain.value,
       encoding: radios.querySelector('input:checked').value,
-    });
+    }), 'Could not encode');
     lastUrl = outcome.ok ? outcome.url : '';
     decodeButton.disabled = !lastUrl;
     if (!outcome.ok) return results.showError(outcome.error);
@@ -354,10 +372,10 @@ function buildEncode(sendToDecode) {
 
 function buildDecode() {
   const { column, results } = addPanel('Decode');
-  const ex = app.meta.examples;
+  const ex = EXAMPLES;
   const card = new Card('Decode a Retail ID URL',
-    'Paste a scanned QR URL (or just its short code). RetailIdPair detects base36 or base64 '
-    + 'and returns the batch ID and index.');
+    'Paste a scanned QR URL (or just its short code). RetailIdPair detects base36 or URL-safe '
+    + 'base64 (including codes with - or _) and returns the batch ID and index.');
   column.append(card.root);
 
   const url = card.addRow('URL or code', onEnter(textInput(ex.url), decode), `e.g. ${ex.url}`);
@@ -370,8 +388,8 @@ function buildDecode() {
     decode();
   });
 
-  async function decode() {
-    const outcome = await request('/api/decode', { url: url.value, strict: strict.checked });
+  function decode() {
+    const outcome = local(() => codec.decode({ url: url.value, strict: strict.checked }), 'Could not decode');
     if (!outcome.ok) return results.showError(outcome.error);
     results.showFields(outcome.title, outcome.fields, outcome.urlKeys);
   }

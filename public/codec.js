@@ -1,4 +1,12 @@
-/** Encode and Decode: offline features of the SDK (no API keys needed). */
+/**
+ * Encode and Decode: offline features of the SDK (no API keys needed).
+ *
+ * Runs in the browser: index.html maps the bare `@metrc/retailid` specifiers
+ * to the SDK's bundles, which the server serves from the installed package.
+ * The tests import this same file in Node, where the specifiers resolve normally.
+ * `@metrc/retailid/api` is only used for `shortCodeFromUrl()`; its client
+ * (which needs API keys) is never created here.
+ */
 
 import { ObjectId, RetailIdPair, VarInt, getShortUrl } from '@metrc/retailid';
 import { shortCodeFromUrl } from '@metrc/retailid/api';

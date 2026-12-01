@@ -8,13 +8,12 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { get as httpGet } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
-
-import { RetailIdPair } from '@metrc/retailid';
 
 import { createApp } from '../src/server.js';
 import { calls, fakeApi } from './fake-api.js';
@@ -86,6 +85,24 @@ describe('page', () => {
     assert.ok(meta.tabs.every((t) => t.actions.every((a) => !('call' in a))));
   });
 
+  test('serves the SDK bundles that Encode and Decode run on in the page', async () => {
+    const page = await fetch(appUrl + '/');
+    const html = await page.text();
+    const importMap = html.match(/<script type="importmap">([\s\S]*?)<\/script>/)[1];
+    const hash = createHash('sha256').update(importMap).digest('base64');
+    assert.ok(page.headers.get('content-security-policy').includes(`'sha256-${hash}'`), 'CSP must allow the import map');
+    const { imports } = JSON.parse(importMap);
+    for (const path of ['./codec.js', imports['@metrc/retailid'], imports['@metrc/retailid/api']]) {
+      const response = await fetch(new URL(path, appUrl + '/'));
+      assert.equal(response.status, 200, path);
+      assert.match(response.headers.get('content-type'), /javascript/, path);
+    }
+    // Encode and Decode are no longer server routes.
+    assert.equal((await fetch(appUrl + '/api/encode', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    })).status, 404);
+  });
+
   test('rejects requests from other sites', async () => {
     // fetch() does not let callers set Host, so use node:http for the DNS-rebinding case.
     const wrongHost = await new Promise((resolve, reject) => {
@@ -154,60 +171,6 @@ describe('settings', () => {
     assert.equal(outcome.ok, false);
     assert.equal(outcome.error.title, 'Settings incomplete');
     assert.equal(calls.length, 0);
-  });
-});
-
-// -- encode / decode ---------------------------------------------------------
-
-describe('encode and decode', () => {
-  test('encode a known vector', async () => {
-    let outcome = await post('/api/encode', {
-      batchId: 'abcdef012345670000027190', index: '1', domain: '1a4.com', encoding: 'base36',
-    });
-    assert.equal(outcome.url, 'HTTPS://1A4.COM/10NOIEYKAJDG6CF0EXGJL');
-    outcome = await post('/api/encode', {
-      batchId: 'abcdef012345670000027190', index: '1', domain: 'example.com', encoding: 'base64',
-    });
-    assert.ok(outcome.url.startsWith('https://example.com/'));
-    const pair = new RetailIdPair(outcome.url);
-    assert.deepEqual([pair.batchId.toHexString(), pair.index], ['abcdef012345670000027190', 1]);
-  });
-
-  test('encode rejects bad input', async () => {
-    let outcome = await post('/api/encode', { batchId: 'xyz', index: '1' });
-    assert.equal(outcome.ok, false);
-    assert.equal(outcome.error.title, 'Could not encode');
-    outcome = await post('/api/encode', { batchId: 'abcdef012345670000027190', index: '-1' });
-    assert.match(outcome.error.message, /whole number/);
-  });
-
-  test('random batch IDs are valid ObjectIds', async () => {
-    const { batchId } = await post('/api/random-batch-id');
-    assert.match(batchId, /^[0-9a-f]{24}$/);
-  });
-
-  test('encode then decode round trip', async () => {
-    const encoded = await post('/api/encode', { batchId: 'abcdef012345670000027190', index: '300', encoding: 'base64' });
-    const decoded = await post('/api/decode', { url: encoded.url });
-    const fields = Object.fromEntries(decoded.fields);
-    assert.equal(fields['Batch ID'], 'abcdef012345670000027190');
-    assert.equal(fields.Index, '300');
-    assert.match(fields['Detected encoding'], /base64/);
-  });
-
-  test('decode a known vector', async () => {
-    const outcome = await post('/api/decode', { url: 'HTTPS://1A4.COM/10NOIEYKAJDG6CF0EXGJL' });
-    const fields = Object.fromEntries(outcome.fields);
-    assert.equal(fields['Batch ID'], 'abcdef012345670000027190');
-    assert.equal(fields.Index, '1');
-    assert.equal(fields['Detected encoding'], 'base36');
-    assert.equal(fields['Known Retail ID prefix'], 'yes');
-  });
-
-  test('decode rejects bad input', async () => {
-    const outcome = await post('/api/decode', { url: 'https://1a4.com/!!' });
-    assert.equal(outcome.ok, false);
-    assert.equal(outcome.error.title, 'Could not decode');
   });
 });
 

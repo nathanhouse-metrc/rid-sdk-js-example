@@ -2,9 +2,10 @@
  * Retail ID SDK Explorer: a local web app for trying the @metrc/retailid SDK.
  *
  * The SDK's API client is server-side only (it carries API keys and refuses to
- * run in a browser), so this small Node server runs every SDK call and the
- * browser page in `public/` is only the UI. The server listens on 127.0.0.1
- * and never sends the saved API keys to the page.
+ * run in a browser), so this small Node server runs every API call. Encode and
+ * Decode need no keys and run in the browser page in `public/`, on the SDK
+ * bundles this server serves. The server listens on 127.0.0.1 and never sends
+ * the saved API keys to the page.
  *
  *   npm start                 start and open the app in the default browser
  *   npm start -- --no-open    start without opening a browser
@@ -12,6 +13,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -21,16 +23,32 @@ import { RetailIdClient } from '@metrc/retailid/api';
 import { loadConfig } from '@metrc/retailid/node';
 
 import { ACTIONS, describeError, formatResult, parseInputs, publicTabs } from './actions.js';
-import * as codec from './codec.js';
 import * as settings from './settings.js';
 
 const PUBLIC_DIR = join(settings.REPO_ROOT, 'public');
+const JS = 'text/javascript; charset=utf-8';
+const sdkFile = (specifier) => fileURLToPath(import.meta.resolve(specifier));
 const STATIC_FILES = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/index.html': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/': [join(PUBLIC_DIR, 'index.html'), 'text/html; charset=utf-8'],
+  '/index.html': [join(PUBLIC_DIR, 'index.html'), 'text/html; charset=utf-8'],
+  '/app.js': [join(PUBLIC_DIR, 'app.js'), JS],
+  '/codec.js': [join(PUBLIC_DIR, 'codec.js'), JS],
+  '/styles.css': [join(PUBLIC_DIR, 'styles.css'), 'text/css; charset=utf-8'],
+  // Encode and Decode run in the page, on the SDK's own browser-safe ES module
+  // bundles (see the import map in index.html).
+  '/vendor/retailid.esm.js': [sdkFile('@metrc/retailid'), JS],
+  '/vendor/retailid-api.js': [sdkFile('@metrc/retailid/api'), JS],
 };
+
+const BASE_CSP = "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/** CSP for a page: also allow its inline import map, by hash. */
+function pageCsp(html) {
+  const importMap = String(html).match(/<script type="importmap">([\s\S]*?)<\/script>/);
+  if (!importMap) return BASE_CSP;
+  const hash = createHash('sha256').update(importMap[1]).digest('base64');
+  return `${BASE_CSP}; script-src 'self' 'sha256-${hash}'`;
+}
 const MAX_BODY_BYTES = 1024 * 1024;
 
 const SETTINGS_LABELS = {
@@ -63,12 +81,6 @@ async function meta() {
       hint: SETTINGS_LABELS[key][1],
       secret: settings.KEY_FIELDS.includes(key),
     })),
-    examples: {
-      batchId: codec.EXAMPLE_BATCH_ID,
-      index: String(codec.EXAMPLE_INDEX),
-      url: codec.EXAMPLE_URL,
-      domain: codec.DEFAULT_DOMAIN,
-    },
     tabs: publicTabs(),
   };
 }
@@ -167,17 +179,9 @@ async function outcome(work) {
   }
 }
 
-function codecOutcome(work, failTitle) {
-  try {
-    return { ok: true, ...work() };
-  } catch (error) {
-    return { ok: false, error: { title: failTitle, message: error.message, detail: '' } };
-  }
-}
-
 // -- HTTP --------------------------------------------------------------------
 
-function send(res, status, body, type = 'application/json; charset=utf-8') {
+function send(res, status, body, type = 'application/json; charset=utf-8', csp = BASE_CSP) {
   const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': type,
@@ -185,7 +189,7 @@ function send(res, status, body, type = 'application/json; charset=utf-8') {
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    'Content-Security-Policy': csp,
   });
   res.end(data);
 }
@@ -226,9 +230,6 @@ function allowed(req, port) {
 const POST_ROUTES = {
   '/api/settings': (body) => saveSettingsForm(body),
   '/api/test-connection': () => outcome(testConnection),
-  '/api/encode': (body) => codecOutcome(() => codec.encode(body), 'Could not encode'),
-  '/api/decode': (body) => codecOutcome(() => codec.decode(body), 'Could not decode'),
-  '/api/random-batch-id': () => ({ batchId: codec.randomBatchId() }),
 };
 
 const GET_ROUTES = {
@@ -243,7 +244,8 @@ async function handle(req, res, port) {
   if (req.method === 'GET') {
     if (STATIC_FILES[pathname]) {
       const [file, type] = STATIC_FILES[pathname];
-      return send(res, 200, await readFile(join(PUBLIC_DIR, file)), type);
+      const data = await readFile(file);
+      return send(res, 200, data, type, type.startsWith('text/html') ? pageCsp(data) : BASE_CSP);
     }
     if (GET_ROUTES[pathname]) return send(res, 200, await GET_ROUTES[pathname]());
     return send(res, 404, { error: 'Not found' });
